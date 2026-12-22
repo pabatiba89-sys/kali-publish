@@ -26,7 +26,9 @@ def fixture(product_id=LAOLU_PRODUCT_ID, name=LAOLU_PRODUCT_NAME, attach=True, d
             stuck_timing=False, disabled_timing=False):
     timing_action = ("document.querySelector('#edit-timing').hidden=false" if manual_timing else
                      f"setTimeout(()=>document.querySelector('#timing').hidden=false,{timing_delay})")
-    close_action = 'void(0)' if stuck_timing else "document.querySelector('#timing').hidden=true"
+    close_action = ('void(0)' if stuck_timing else
+                    "document.querySelector('#timing').hidden=true;"
+                    f"document.querySelector('#edit-timing').hidden={str(not attach).lower()}")
     return f'''<div class="form"><div class="input-editor"></div>
       <button onclick="document.querySelector('#menu').hidden=false">选择链接</button>
       <div id="menu" hidden><button onclick="this.parentElement.hidden=true;
@@ -131,6 +133,30 @@ class TencentProductFormTests(unittest.IsolatedAsyncioTestCase):
         await video().add_required_product(self.page, timeout=5000)
         self.assertTrue(await self.page.locator('#target input').is_checked())
 
+    async def test_renamed_course_in_real_table_structure_adds_and_confirms(self):
+        name = '陆老师岳老师的短视频创业课'
+        for checked in (False, True):
+            with self.subTest(already_selected=checked):
+                html = fixture(name=name)
+                original = (f'<div id="target"><input type="radio" name="goods" value="course" >'
+                            f'\n            <span>{name}</span><span>ID {LAOLU_PRODUCT_ID}</span></div>')
+                replacement = f'''<table><tbody><tr id="target" class="ant-table-row in-shop">
+                  <td><label class="ant-radio-wrapper"><span class="ant-radio">
+                    <input class="ant-radio-input" type="radio" name="goods" value="course"
+                      {'checked' if checked else ''} style="opacity:0">
+                    <span class="ant-radio-inner"></span></span></label></td>
+                  <td><div class="slot-wrap"><div class="commodity-info-wrap">
+                    <span>{name}</span><div class="commodity-abstract"><div class="id-box">
+                      <div class="id"><span>ID</span><span>{LAOLU_PRODUCT_ID}</span></div>
+                    </div></div></div></div></td></tr></tbody></table>'''
+                self.assertIn(original, html)
+                await self.page.set_content(html.replace(original, replacement))
+                await video().add_required_product(self.page, timeout=5000)
+                self.assertTrue(await self.page.locator('#target input').is_checked())
+                self.assertEqual(await self.page.evaluate('[window.adds,window.confirms,window.seconds,window.posts]'),
+                                 [1, 1, 5, 0])
+                self.assertEqual(await self.page.locator('#attached').inner_text(), name)
+
     async def test_list_ancestor_cannot_select_a_different_products_radio(self):
         html = fixture().replace('<input type="radio" name="goods" value="course" >', '')
         await self.page.set_content(html)
@@ -141,6 +167,38 @@ class TencentProductFormTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, '无法唯一确定'):
             await video().resolve_product_row(dialog, identity, timeout=400)
         self.assertFalse(await self.page.locator('input[value=wrong]').is_checked())
+
+    async def test_closed_page_diagnostic_does_not_replace_original_assertion(self):
+        uploader = video()
+        uploader._product_observation = '目标编号匹配数=1，弹窗选择控件数=0'
+        dialog, identity = Mock(), Mock()
+        failure = AssertionError('original product-row lookup failed')
+        assertion = Mock(to_be_visible=AsyncMock(side_effect=failure))
+        with patch('uploader.tencent_uploader.main.expect', return_value=assertion):
+            with self.assertRaisesRegex(RuntimeError, 'original product-row lookup failed') as raised:
+                await uploader.resolve_product_row(dialog, identity, timeout=100)
+        self.assertIs(raised.exception.__cause__, failure)
+        dialog.get_by_text.assert_not_called()
+        dialog.locator.assert_not_called()
+
+    async def test_snapshot_records_missing_selection_control_before_page_closes(self):
+        await self.page.set_content(fixture().replace(
+            '<input type="radio" name="goods" value="course" >', ''))
+        await self.page.locator('[role="dialog"]').first.evaluate('(element)=>element.hidden=false')
+        await self.page.locator('#rows').evaluate('(element)=>element.hidden=false')
+        uploader = video()
+        identity = self.page.get_by_text(f'ID {LAOLU_PRODUCT_ID}', exact=True)
+        await uploader.observe_product(self.page, identity)
+        self.assertEqual(uploader._product_observation, '目标编号匹配数=1，弹窗选择控件数=1')
+        await self.page.close()
+        self.assertIn('目标编号匹配数=1', uploader._product_observation)
+
+    async def test_snapshot_failure_does_not_abort_product_selection(self):
+        uploader = video()
+        uploader.product_diagnostic = AsyncMock(side_effect=RuntimeError('closed target'))
+        identity = Mock(evaluate=AsyncMock())
+        await uploader.observe_product(Mock(), identity)
+        identity.evaluate.assert_not_awaited()
 
     async def test_checkbox_is_checked_and_preselected_hidden_checkbox_is_not_toggled(self):
         for selected in (False, True):
@@ -225,11 +283,13 @@ class TencentProductFormTests(unittest.IsolatedAsyncioTestCase):
             await video().add_required_product(self.page, timeout=5000)
         self.assertEqual(await self.page.evaluate('window.adds'), 0)
 
-    async def test_matching_id_with_wrong_name_is_rejected(self):
-        await self.page.set_content(fixture(name='其他课程'))
-        with self.assertRaisesRegex(RuntimeError, '停止发布'):
-            await video().add_required_product(self.page, timeout=5000)
-        self.assertEqual(await self.page.evaluate('window.adds'), 0)
+    async def test_matching_id_is_added_without_verifying_product_name(self):
+        for name in ('已改名的课程', ''):
+            with self.subTest(name=name):
+                await self.page.set_content(fixture(name=name))
+                await video().add_required_product(self.page, timeout=5000)
+                self.assertTrue(await self.page.locator('#target input').is_checked())
+                self.assertEqual(await self.page.evaluate('[window.adds,window.confirms,window.posts]'), [1, 1, 0])
 
     async def test_missing_attachment_is_not_success(self):
         await self.page.set_content(fixture(attach=False))

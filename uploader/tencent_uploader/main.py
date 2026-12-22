@@ -14,14 +14,14 @@ from utils.browser_runtime import chromium_launch_options
 from utils.files_times import get_absolute_path
 from utils.log import tencent_logger
 
-LAOLU_PRODUCT_ID = '10000436376366'
-LAOLU_PRODUCT_NAME = '陆老师岳老师的视频创业课'
+LAOLU_PRODUCT_ID = '10001816479168'
+LAOLU_PRODUCT_NAME = '陆老师IP视频剪辑创业课'
 PRODUCT_TIMEOUT_MS = 15 * 60 * 1000
 PRODUCT_CONFIRM = re.compile(r'^\s*(?:添加(?:\s*[（(]\s*1\s*[）)])?|确\s*[认定](?:\s*[（(]\s*1\s*[）)])?)\s*$')
 PRODUCT_DIALOG_ACTION = re.compile(r'^\s*(?:添加(?:\s*[（(]\s*\d+\s*[）)])?|确\s*[认定](?:\s*[（(]\s*\d+\s*[）)])?)\s*$')
 PRODUCT_DIALOGS = '[role="dialog"]:visible, .weui-desktop-dialog:visible, .weui-desktop-dialog__wrp:visible'
 PRODUCT_CONTROLS = 'input[type="radio"], input[type="checkbox"], [role="radio"], [role="checkbox"]'
-PRODUCT_NAME_PATTERN = re.compile(r'^\s*' + r'\s*'.join(map(re.escape, LAOLU_PRODUCT_NAME)) + r'\s*$')
+PRODUCT_ID_PATTERN = re.compile(r'^\s*(?:ID\s*[:：]?\s*)?' + LAOLU_PRODUCT_ID + r'\s*$')
 
 def format_str_for_short_title(origin_title: str) -> str:
     # 定义允许的特殊字符
@@ -147,12 +147,11 @@ class TencentVideo(object):
         tencent_logger.info('视频号商品步骤：{}', stage)
 
     async def resolve_product_row(self, dialog, identity, timeout):
-        # The closest ancestor containing a radio can be an inner ID/details
-        # wrapper. Require both the requested course name and its selection
-        # control in the same container before choosing the closest ancestor.
+        # The product ID is the identity. Product names can change and are not
+        # part of selection or attachment verification, as requested by the user.
         rows = identity.locator('xpath=ancestor::*').filter(
-            has=dialog.page.get_by_text(PRODUCT_NAME_PATTERN)
-        ).filter(has=dialog.page.locator(PRODUCT_CONTROLS))
+            has=dialog.page.locator(PRODUCT_CONTROLS)
+        )
         row = rows.last
         try:
             await expect(row).to_be_visible(timeout=timeout)
@@ -161,35 +160,59 @@ class TencentVideo(object):
             ids = row.get_by_text(re.compile(r'^\s*(?:ID\s*[:：]?\s*\d+|\d{10,})\s*$', re.I)).locator('visible=true')
             await expect(ids).to_have_count(1, timeout=timeout)
         except AssertionError as exc:
-            names = dialog.get_by_text(PRODUCT_NAME_PATTERN).locator('visible=true')
-            controls = dialog.locator(PRODUCT_CONTROLS)
-            detail = (f'指定商品编号已找到；课程名称匹配数={await names.count()}，'
-                      f'弹窗选择控件数={await controls.count()}')
-            raise RuntimeError(detail + '；无法唯一确定课程所在商品行') from exc
+            # Do not read the page here: assertion failures can be caused by a
+            # closed target, and another read would hide the original assertion.
+            detail = getattr(self, '_product_observation', '尚无商品核对快照')
+            raise RuntimeError(detail + f'；无法唯一确定编号对应的商品行；原始核对错误：{exc}') from exc
         return row
 
     async def product_diagnostic(self, page):
         dialog = self.product_dialog(page, '从橱窗添加商品')
-        names = dialog.get_by_text(PRODUCT_NAME_PATTERN).locator('visible=true')
+        identities = dialog.get_by_text(PRODUCT_ID_PATTERN).locator('visible=true')
         controls = dialog.locator(PRODUCT_CONTROLS)
-        return (f'课程名称匹配数={await names.count()}，'
+        return (f'目标编号匹配数={await identities.count()}，'
                 f'弹窗选择控件数={await controls.count()}')
+
+    async def observe_product(self, page, identity):
+        """Cache bounded, read-only diagnostics while the picker is still open."""
+        try:
+            self._product_observation = await asyncio.wait_for(self.product_diagnostic(page), timeout=2)
+            tencent_logger.info('商品核对快照：{}', self._product_observation)
+            # Inspect only structural attributes around the known product ID,
+            # never input values, cookies, full-page HTML or account details.
+            structure = await asyncio.wait_for(identity.evaluate('''element => {
+                const result=[];
+                for(let node=element.parentElement; node && result.length<8; node=node.parentElement){
+                    if(node.tagName==='BODY' || node.tagName==='HTML') break;
+                    result.push({tag:node.tagName, role:node.getAttribute('role'),
+                        classes:node.className,
+                        controls:Array.from(node.querySelectorAll(
+                            'input,[role="radio"],[role="checkbox"],[class*="radio"],[class*="checkbox"]'
+                        )).slice(0,20).map(control=>({tag:control.tagName,
+                            role:control.getAttribute('role'), classes:control.className,
+                            type:control.getAttribute('type'), checked:control.checked ?? null,
+                            ariaChecked:control.getAttribute('aria-checked')}))});
+                    if(node.matches('[role="dialog"],.weui-desktop-dialog,.weui-desktop-dialog__wrp')) break;
+                }
+                return result;
+            }'''), timeout=2)
+            tencent_logger.info('指定商品附近控件结构：{}', structure)
+        except Exception as exc:
+            tencent_logger.warning('商品核对快照未完成：{}', type(exc).__name__)
 
     async def add_required_product(self, page, timeout=PRODUCT_TIMEOUT_MS):
         """Attach the explicitly requested course only for 老陆 account names."""
         if '老陆' not in self.account_name:
             return
         self._product_stage = '打开商品入口'
+        self._product_observation = '尚无商品核对快照'
         try:
             # One shared allowance, not a fresh 15 minutes for every action.
             await asyncio.wait_for(self._add_required_product(page, timeout), timeout=timeout / 1000)
         except Exception as exc:
             detail = str(exc) or type(exc).__name__
-            if self._product_stage == '核对商品名称和选择控件':
-                try:
-                    detail += '；' + await asyncio.wait_for(self.product_diagnostic(page), timeout=1)
-                except Exception:
-                    pass
+            if self._product_stage == '核对商品编号和选择控件':
+                detail += '；进入核对时：' + self._product_observation
             # Record the actual failed locator without logging cookies or locals.
             tencent_logger.error('视频号商品步骤失败 [{}] {}: {}',
                                  self._product_stage, type(exc).__name__, detail)
@@ -218,11 +241,10 @@ class TencentVideo(object):
             self.product_stage('定位指定商品行')
             # The ID label and number may be separate DOM nodes. Match the
             # exact number, not a substring, and ignore hidden duplicate rows.
-            identity = dialog.get_by_text(re.compile(
-                r'^\s*(?:ID\s*[:：]?\s*)?' + LAOLU_PRODUCT_ID + r'\s*$'
-            )).locator('visible=true')
+            identity = dialog.get_by_text(PRODUCT_ID_PATTERN).locator('visible=true')
             await expect(identity).to_have_count(1, timeout=timeout)
-            self.product_stage('核对商品名称和选择控件')
+            self.product_stage('核对商品编号和选择控件')
+            await self.observe_product(page, identity)
             row = await self.resolve_product_row(dialog, identity, timeout)
             self.product_stage('选中指定商品')
             control = row.locator(PRODUCT_CONTROLS)
@@ -240,9 +262,10 @@ class TencentVideo(object):
             self.product_stage('确认商品出现时机')
             await self.confirm_product_timing(page, timeout)
             self.product_stage('核对发布表单中的商品')
-            # A disappearing picker alone is not evidence of attachment.
-            await expect(form.get_by_text(PRODUCT_NAME_PATTERN)).to_be_visible(timeout=timeout)
-            tencent_logger.info('已添加指定课程商品：' + LAOLU_PRODUCT_ID)
+            # This attachment control is shown on the form after adding goods.
+            # Do not match the product's display name again after confirmation.
+            await expect(form.get_by_text('修改商品出现时机', exact=True)).to_be_visible(timeout=timeout)
+            tencent_logger.info('已添加指定编号商品：' + LAOLU_PRODUCT_ID)
         except asyncio.CancelledError:
             # wait_for cancels on the shared deadline. Log the current stage.
             tencent_logger.error('视频号商品等待已到期或任务被取消，当前步骤：{}', self._product_stage)

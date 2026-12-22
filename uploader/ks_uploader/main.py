@@ -61,7 +61,9 @@ class KSVideo(object):
     def __init__(self, title, file_path, tags, publish_date: datetime, account_file,enableTimer=False):
         self.title = title  # 视频标题
         self.file_path = file_path
-        self.tags = tags
+        self.tags = list(tags or [])
+        # 快手发布的第三个话题固定为活动话题；复制列表以免影响其他平台。
+        self.tags[2:3] = ['喜爱度激励计划']
         self.publish_date = publish_date
         self.account_file = account_file
         self.date_format = '%Y-%m-%d %H:%M'

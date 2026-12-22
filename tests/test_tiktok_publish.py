@@ -1,10 +1,12 @@
 """Network-isolated regression fixtures for TikTok's final confirmation."""
 import unittest
 from datetime import datetime
+from unittest.mock import AsyncMock, patch
 
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError, async_playwright
 
 from uploader.tk_uploader.main import TiktokVideo
+from uploader.tk_uploader import main as tiktok
 from utils.browser_runtime import chromium_launch_options
 
 
@@ -15,6 +17,42 @@ WARNING = """<section id="warning">
   <button>取消</button>
   <button id="confirm" onclick="window.confirms++">立即发布</button>
 </section>"""
+
+
+class TikTokLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def run_upload(self, publish_error=None, save_error=None, close_error=None):
+        uploader = TiktokVideo("title", "unused", [], 0, "unused")
+        context, browser = AsyncMock(), AsyncMock()
+        context.pages = []
+        context.storage_state.side_effect = save_error
+        context.close.side_effect = close_error
+        browser.close.side_effect = close_error
+        # No live browser or platform calls in these lifecycle tests.
+        browser.new_browser_cdp_session.side_effect = RuntimeError("no connection")
+        uploader.open_upload_page = AsyncMock(return_value=AsyncMock())
+        uploader.add_title_tags = AsyncMock()
+        uploader.detect_upload_status = AsyncMock()
+        uploader.click_publish = AsyncMock(side_effect=publish_error)
+        with patch.object(tiktok, "_open_account_context", AsyncMock(return_value=(context, browser))), patch.object(
+            tiktok, "set_init_script", AsyncMock(return_value=context)
+        ):
+            await uploader.upload(None)
+        return uploader, context, browser
+
+    async def test_cookie_save_failure_does_not_turn_confirmed_post_into_failure(self):
+        uploader, context, browser = await self.run_upload(save_error=OSError("cannot save"))
+        uploader.click_publish.assert_awaited_once()
+        context.close.assert_awaited_once()
+        browser.close.assert_awaited_once()
+
+    async def test_close_failure_preserves_original_publish_error(self):
+        original = RuntimeError("result not confirmed")
+        with self.assertRaises(RuntimeError) as caught:
+            await self.run_upload(publish_error=original, close_error=RuntimeError("close failed"))
+        self.assertIs(caught.exception, original)
+
+    def test_result_wait_is_at_least_fifteen_minutes(self):
+        self.assertGreaterEqual(TiktokVideo.wait_for_publish_result.__defaults__[0], 900000)
 
 
 class TikTokPublishTests(unittest.IsolatedAsyncioTestCase):

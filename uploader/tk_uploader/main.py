@@ -19,11 +19,13 @@ from utils.browser_runtime import (
     save_chrome_storage_state,
 )
 from utils.log import tiktok_logger
+from utils.publish_lifecycle import close_owned_browser
 from conf import LOCAL_CHROME_HEADLESS
 
 TIKTOK_LOGIN_URL = "https://www.tiktok.com/login?lang=en"
 TIKTOK_STUDIO_URL = "https://www.tiktok.com/tiktokstudio/upload?lang=en"
 TIKTOK_LOGIN_COOKIES = {"sessionid"}
+TIKTOK_RESULT_TIMEOUT_MS = 15 * 60 * 1000
 
 
 def _stop_chrome_process(process: subprocess.Popen) -> None:
@@ -248,41 +250,95 @@ class TiktokVideo(object):
         await file_chooser.set_files(self.file_path)
 
     async def upload(self, playwright: Playwright) -> None:
-        context, browser = await _open_account_context(
-            playwright, self.account_file, headless=self.headless
-        )
+        context = browser = None
+        stage = "打开发布会话"
         try:
+            context, browser = await _open_account_context(
+                playwright, self.account_file, headless=self.headless
+            )
             context = await set_init_script(context)
             page = await context.new_page()
+            stage = "打开上传页面"
+            tiktok_logger.info(f"TikTok 发布阶段：{stage}")
             file_input = await self.open_upload_page(page)
+            stage = "选择视频文件"
             tiktok_logger.info(f'[+]Uploading-------{self.title}.mp4')
             await file_input.set_input_files(self.file_path)
+            tiktok_logger.info("TikTok 文件已交给上传控件，等待标题和话题编辑器")
+            stage = "填写标题和话题"
             await self.add_title_tags(page)
+            stage = "等待上传完成"
+            tiktok_logger.info(f"TikTok 发布阶段：{stage}")
             await self.detect_upload_status(page)
             if self.thumbnail_path:
+                stage = "设置封面"
                 await self.upload_thumbnail(page)
             if self.publish_date != 0:
+                stage = "设置定时发布"
                 await self.set_schedule_time(page, self.publish_date)
+            stage = "提交并确认发布结果"
+            tiktok_logger.info(f"TikTok 发布阶段：{stage}")
             await self.click_publish(page)
-            await context.storage_state(path=chrome_storage_state_path(self.account_file))
+            try:
+                await asyncio.wait_for(context.storage_state(
+                    path=chrome_storage_state_path(self.account_file)
+                ), timeout=15)
+            except Exception:
+                tiktok_logger.warning("TikTok 已确认发布成功，但登录状态保存失败；请勿重复发布")
+        except Exception as exc:
+            tiktok_logger.error(f"TikTok 发布失败 [{stage}] {type(exc).__name__}: {exc}")
+            raise
         finally:
-            await _close_account_context(context, browser)
+            await close_owned_browser(context, browser, tiktok_logger)
 
-    async def open_upload_page(self, page):
+    async def open_upload_page(self, page, timeout=900000):
         try:
             await page.goto(TIKTOK_STUDIO_URL, wait_until="domcontentloaded", timeout=60000)
         except PlaywrightTimeoutError:
             # A slow resource must not abort an already usable upload form.
             tiktok_logger.warning("TikTok 页面加载较慢，继续检查上传控件")
-        deadline = asyncio.get_running_loop().time() + 60000 / 1000
+        deadline = asyncio.get_running_loop().time() + timeout / 1000
         while asyncio.get_running_loop().time() < deadline:
             if "/login" in page.url.lower():
                 raise RuntimeError("TikTok 登录态失效，请重新登录")
             for frame in page.frames:
-                file_input = frame.locator('input[type="file"][accept*="video"]').first
-                if await file_input.count():
-                    self.locator_base = frame.locator("body")
-                    return file_input
+                # Some Studio versions advertise extensions (.mp4/.mov), not
+                # a video MIME type. Never substitute an image-only input.
+                inputs = frame.locator('input[type="file"]')
+                for index in range(await inputs.count()):
+                    file_input = inputs.nth(index)
+                    accept = (await file_input.get_attribute("accept") or "").lower()
+                    tokens = {token.strip() for token in accept.split(",")}
+                    if (any(token.startswith("video/") for token in tokens)
+                            or tokens.intersection({".mp4", ".mov", ".webm", ".m4v", ".avi", ".mkv"})):
+                        if not await file_input.is_enabled():
+                            continue
+                        self.locator_base = frame.locator("body")
+                        tiktok_logger.info("TikTok 已找到视频上传控件")
+                        return file_input
+                # A lazy input may be created only by the visible file button.
+                # Capture the native chooser once and use its actual input.
+                buttons = frame.get_by_role("button", name=re.compile(
+                    r"^(选择文件|选择视频|選擇檔案|選擇文件|選擇影片|Select file|Select video)$", re.I
+                ))
+                for index in range(await buttons.count()):
+                    button = buttons.nth(index)
+                    if not await button.is_visible() or not await button.is_enabled():
+                        continue
+                    tiktok_logger.info("TikTok 点击选择文件，等待原生文件选择控件")
+                    async with page.expect_file_chooser(timeout=5000) as chooser_info:
+                        await button.click(timeout=5000)
+                    chooser = await chooser_info.value
+                    element = chooser.element
+                    accept = (await element.get_attribute("accept") or "").lower()
+                    if accept and not ("video/" in accept or any(
+                        token.strip() in {".mp4", ".mov", ".webm", ".m4v", ".avi", ".mkv"}
+                        for token in accept.split(",")
+                    )):
+                        raise RuntimeError("TikTok 选择文件按钮未打开视频上传控件，已停止上传")
+                    owner = await element.owner_frame()
+                    self.locator_base = (owner or frame).locator("body")
+                    return element
             await asyncio.sleep(0.25)
         raise TimeoutError("TikTok 未出现视频上传控件，请检查页面是否有验证提示")
 
@@ -361,7 +417,7 @@ class TiktokVideo(object):
                 return True
         return False
 
-    async def wait_for_publish_result(self, page, timeout=300000):
+    async def wait_for_publish_result(self, page, timeout=TIKTOK_RESULT_TIMEOUT_MS):
         deadline = asyncio.get_running_loop().time() + timeout / 1000
         confirmed = False
         while asyncio.get_running_loop().time() < deadline:
@@ -383,7 +439,9 @@ class TiktokVideo(object):
         except PlaywrightTimeoutError:
             pass
         publish_button = self.publish_button()
+        tiktok_logger.info("TikTok 等待发布按钮可用，即将单次提交")
         await publish_button.click(timeout=60000)
+        tiktok_logger.info("TikTok 已点击发布，等待弹窗确认或平台结果（最多15分钟）")
         # Submit once; a slow confirmation must not trigger duplicate posts.
         await self.wait_for_publish_result(page)
         tiktok_logger.success("  [-] video published success")

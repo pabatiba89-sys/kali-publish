@@ -316,6 +316,42 @@ class PublishFormTests(unittest.IsolatedAsyncioTestCase):
         file_input = await uploader.open_upload_page(wrapper)
         self.assertEqual(await file_input.get_attribute("accept"), "video/mp4")
 
+    async def test_tiktok_finds_extension_input_without_selecting_cover(self):
+        await self.page.set_content('''<input type=file accept="image/*">
+            <input id=video type=file accept=".MP4, .MOV">''')
+        wrapper = SimpleNamespace(goto=AsyncMock(), url="https://www.tiktok.com/tiktokstudio/upload", frames=self.page.frames)
+        uploader = TiktokVideo("title", "unused", [], 0, "unused")
+        file_input = await uploader.open_upload_page(wrapper, timeout=1000)
+        self.assertEqual(await file_input.get_attribute("id"), "video")
+
+    async def test_tiktok_select_file_creates_input_lazily(self):
+        await self.page.set_content('''<script>window.choices=0</script>
+            <button onclick="window.choices++;const input=document.createElement('input');
+              input.type='file';input.hidden=true;document.body.append(input);input.click()">选择文件</button>''')
+        wrapper = SimpleNamespace(goto=AsyncMock(), url="https://www.tiktok.com/tiktokstudio/upload", frames=self.page.frames,
+                                  expect_file_chooser=self.page.expect_file_chooser)
+        uploader = TiktokVideo("title", "unused", [], 0, "unused")
+        file_input = await uploader.open_upload_page(wrapper, timeout=1000)
+        await file_input.set_input_files({"name": "fixture.mp4", "mimeType": "video/mp4", "buffer": b"fixture"})
+        self.assertEqual(await file_input.evaluate("el=>el.files[0].name"), "fixture.mp4")
+        self.assertEqual(await self.page.evaluate("window.choices"), 1)
+
+    async def test_tiktok_ignores_image_only_input(self):
+        await self.page.set_content('<input type=file accept="image/*">')
+        wrapper = SimpleNamespace(goto=AsyncMock(), url="https://www.tiktok.com/tiktokstudio/upload", frames=self.page.frames)
+        uploader = TiktokVideo("title", "unused", [], 0, "unused")
+        with self.assertRaisesRegex(TimeoutError, "视频上传控件"):
+            await uploader.open_upload_page(wrapper, timeout=300)
+
+    async def test_tiktok_rejects_image_chooser(self):
+        await self.page.set_content('''<input id=cover hidden type=file accept="image/*">
+            <button onclick="document.querySelector('#cover').click()">Select file</button>''')
+        wrapper = SimpleNamespace(goto=AsyncMock(), url="https://www.tiktok.com/tiktokstudio/upload", frames=self.page.frames,
+                                  expect_file_chooser=self.page.expect_file_chooser)
+        uploader = TiktokVideo("title", "unused", [], 0, "unused")
+        with self.assertRaisesRegex(RuntimeError, "未打开视频上传控件"):
+            await uploader.open_upload_page(wrapper, timeout=1000)
+
     async def test_instagram_reels_notice_and_chinese_continue_steps(self):
         await self.page.set_content('''
             <div role="dialog">视频帖现在会以 Reels 的形式分享
